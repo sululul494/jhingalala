@@ -1,0 +1,3 @@
+# The Icecast python server uses standard library only and has no external dependencies.
+# The dependency below is for your Highrise bot (main.py) if deployed or run:
+highrise-bot-sdk==24.1.0

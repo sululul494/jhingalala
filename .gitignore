@@ -1,0 +1,54 @@
+# Python files
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+**/.venv/
+**/venv/
+**/env/
+**/.local/
+
+# Backup and old version directories
+final/
+max/
+
+# IDE and System files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Large binaries, archives, and logs (applied recursively)
+**/*.exe
+**/*.zip
+**/*.tar.gz
+**/*.tgz
+**/*.log
+
+# Dynamic state and database JSON files (to protect private data/config)
+UserEmotes.json
+automod_settings.json
+conversations.json
+floor_positions.json
+floor_toggle.json
+last_set_location.json
+user_data.json
+user_profile_data.json
+user_roles.json
+vip_announcement_settings.json
+vip_users.json
+welcome_settings.json
+user_logs.json
+user_unlocks.json
+vip_expiry.json
+moderators.json
+
+# Large media files (keep the directory structure, ignore specific WAVs)
+music/*.wav
+music/*.WAV
+# Exception to keep the directory structure
+!music/.gitkeep
+
+# Environment/Secret files
+**/.env
