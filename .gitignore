@@ -13,7 +13,6 @@ __pycache__/
 final/
 max/
 main.py
-Dockerfile
 bot_emotes.json
 emotes.json
 icecast.xml
