@@ -12,6 +12,15 @@ __pycache__/
 # Backup and old version directories
 final/
 max/
+main.py
+Dockerfile
+bot_emotes.json
+emotes.json
+icecast.xml
+radio.liq
+start.sh
+teleport_positions/
+
 
 # IDE and System files
 .vscode/
