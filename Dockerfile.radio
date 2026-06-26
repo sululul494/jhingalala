@@ -1,0 +1,23 @@
+FROM python:3.11-slim
+
+# Install ffmpeg
+RUN apt-get update && apt-get install -y ffmpeg && rm -rf /var/lib/apt/lists/*
+
+# Set working directory
+WORKDIR /app
+
+# Install dependencies
+RUN pip install --no-cache-dir yt-dlp aiohttp
+
+# Copy source code
+COPY radio_server.py ytdlp_utils.py ./
+
+# Set environment variables
+ENV PORT=8080
+ENV PYTHONUNBUFFERED=1
+
+# Expose port (Railway will override this if needed)
+EXPOSE 8080
+
+# Run the server
+CMD ["python", "radio_server.py"]
