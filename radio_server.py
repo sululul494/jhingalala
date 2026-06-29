@@ -22,6 +22,7 @@ import asyncio
 import json
 import logging
 import os
+import shutil
 import signal
 import struct
 import math
@@ -47,6 +48,27 @@ RADIO_NAME = os.environ.get("RADIO_NAME", "ItachiHits Radio")
 MAX_SONG_DURATION = int(os.environ.get("MAX_SONG_DURATION", 600))
 API_SECRET = os.environ.get("API_SECRET", "")
 ICY_METAINT = 16000  # ICY metadata interval in bytes
+
+# Autoplay playlist config
+AUTOPLAYLIST_URLS = [
+    item.strip() for item in os.environ.get("AUTOPLAYLIST_URLS", "").split(",") if item.strip()
+]
+AUTOPLAYLIST_FILE = os.environ.get("AUTOPLAYLIST_FILE", "")
+AUTOPLAYLIST_REQUESTER = os.environ.get("AUTOPLAYLIST_REQUESTER", "AutoDJ")
+
+
+def _resolve_ffmpeg_path() -> Optional[str]:
+    """Resolve a usable ffmpeg executable path, if one is available."""
+    env_path = os.environ.get("FFMPEG_PATH")
+    if env_path:
+        return env_path
+
+    for candidate in ("ffmpeg", "ffmpeg.exe"):
+        resolved = shutil.which(candidate)
+        if resolved:
+            return resolved
+
+    return None
 
 
 # ─── Data Models ──────────────────────────────────────────────────
@@ -179,10 +201,15 @@ class SilenceGenerator:
         return result[:size]
 
     async def _generate_silence(self) -> bytes:
-        """Generate 5 seconds of MP3 silence using ffmpeg."""
+        """Generate 5 seconds of MP3 silence using ffmpeg when available."""
+        ffmpeg_path = _resolve_ffmpeg_path()
+        if not ffmpeg_path:
+            logger.info("ffmpeg not available; using built-in silence fallback")
+            return b"\xff\xfb\x90\x00" + b"\x00" * 413  # Minimal MP3 frame
+
         try:
             cmd = [
-                "ffmpeg",
+                ffmpeg_path,
                 "-f", "lavfi",
                 "-i", "anullsrc=r=44100:cl=stereo",
                 "-t", "5",
@@ -202,9 +229,11 @@ class SilenceGenerator:
             logger.info(f"Generated {len(stdout)} bytes of MP3 silence")
             return stdout
 
+        except FileNotFoundError:
+            logger.info("ffmpeg executable not found; using built-in silence fallback")
+            return b"\xff\xfb\x90\x00" + b"\x00" * 413  # Minimal MP3 frame
         except Exception as e:
-            logger.error(f"Failed to generate silence: {e}")
-            # Fallback: return minimal valid MP3 frame
+            logger.warning(f"Failed to generate silence with ffmpeg: {e}")
             return b"\xff\xfb\x90\x00" + b"\x00" * 413  # Minimal MP3 frame
 
 
@@ -231,6 +260,11 @@ class AudioStreamer:
         """
         await self.stop()
 
+        ffmpeg_path = _resolve_ffmpeg_path()
+        if not ffmpeg_path:
+            logger.warning("ffmpeg not available; audio streaming disabled")
+            return False
+
         try:
             # First, get the direct audio stream URL
             audio_url = await ytdlp_utils.get_audio_stream_url(youtube_url)
@@ -240,7 +274,7 @@ class AudioStreamer:
 
             # Start ffmpeg to transcode the audio stream to MP3
             cmd = [
-                "ffmpeg",
+                ffmpeg_path,
                 "-reconnect", "1",
                 "-reconnect_streamed", "1",
                 "-reconnect_delay_max", "5",
@@ -273,7 +307,10 @@ class AudioStreamer:
 
     async def read_chunk(self, size: int = 4096) -> Optional[bytes]:
         """Read a chunk of MP3 audio data from the stream."""
-        if not self.is_active or self._process.stdout is None:
+        if not self.is_active:
+            return None
+        
+        if self._process is None or self._process.stdout is None:
             return None
 
         try:
@@ -356,6 +393,16 @@ class TrackQueue:
             self.current = None
             return skipped
 
+    async def finish_current(self) -> Optional[Track]:
+        """Move the current track to history and clear now-playing state."""
+        async with self._lock:
+            finished = self.current
+            if finished:
+                self.history.appendleft(finished)
+                logger.info(f"Finished: {finished.title}")
+            self.current = None
+            return finished
+
     async def clear(self) -> int:
         """Clear the queue. Returns number of tracks removed."""
         async with self._lock:
@@ -396,6 +443,74 @@ class RadioServer:
 
     # ─── Playback Loop ────────────────────────────────────────────
 
+    async def _load_autoplaylist_items(self) -> List[str]:
+        """Load configured autoplay playlist items from env vars or a playlist file."""
+        items: List[str] = []
+
+        if AUTOPLAYLIST_URLS:
+            items.extend(AUTOPLAYLIST_URLS)
+
+        if AUTOPLAYLIST_FILE:
+            if os.path.isfile(AUTOPLAYLIST_FILE):
+                try:
+                    with open(AUTOPLAYLIST_FILE, "r", encoding="utf-8") as f:
+                        for line in f:
+                            line = line.strip()
+                            if not line or line.startswith("#"):
+                                continue
+                            items.append(line)
+                except Exception as e:
+                    logger.warning(f"Failed to read autoplaylist file '{AUTOPLAYLIST_FILE}': {e}")
+            else:
+                logger.warning(f"Autoplaylist file not found: {AUTOPLAYLIST_FILE}")
+
+        return items
+
+    async def _resolve_autoplay_track(self, item: str) -> Optional[Track]:
+        """Resolve a playlist item into a queueable Track."""
+        if ytdlp_utils.is_youtube_url(item):
+            validation = await ytdlp_utils.validate_video(item, MAX_SONG_DURATION)
+            if not validation["valid"]:
+                logger.warning(f"Autoplayitem skipped (invalid video): {item} - {validation['message']}")
+                return None
+            info = validation["info"]
+        else:
+            info = await ytdlp_utils.search_and_pick_best(item)
+            if not info:
+                logger.warning(f"Autoplayitem skipped (no search result): {item}")
+                return None
+            if info.duration > MAX_SONG_DURATION:
+                logger.warning(
+                    f"Autoplayitem skipped (duration too long): {item} ({info.duration_str})"
+                )
+                return None
+
+        return Track(
+            title=info.title,
+            url=info.url,
+            video_id=info.video_id,
+            duration=info.duration,
+            duration_str=info.duration_str,
+            channel=info.channel,
+            requester=AUTOPLAYLIST_REQUESTER,
+        )
+
+    async def _queue_autoplaylist(self) -> int:
+        """Queue configured autoplaylist items before playback begins."""
+        items = await self._load_autoplaylist_items()
+        if not items:
+            return 0
+
+        queued = 0
+        for item in items:
+            track = await self._resolve_autoplay_track(item)
+            if track:
+                await self.queue.add(track)
+                queued += 1
+
+        logger.info(f"Autoplaylist queued {queued} track(s)")
+        return queued
+
     async def _playback_loop(self):
         """
         Main playback loop. Continuously streams audio to all listeners.
@@ -415,6 +530,7 @@ class RadioServer:
                         success = await self.streamer.start(track.url)
                         if not success:
                             logger.warning(f"Failed to stream: {track.title}, skipping...")
+                            await self.queue.finish_current()
                             continue
                     else:
                         # Queue is empty — send silence
@@ -433,6 +549,7 @@ class RadioServer:
                 else:
                     # Track ended — stop streamer, loop will pick up next track
                     await self.streamer.stop()
+                    await self.queue.finish_current()
                     logger.info("Track ended, advancing to next...")
 
             except asyncio.CancelledError:
@@ -578,6 +695,7 @@ class RadioServer:
         """POST /api/skip — Skip the current track."""
         skipped = await self.queue.skip()
         await self.streamer.stop()
+        self._current_metadata = f"StreamTitle='{RADIO_NAME} - Skipped';"
 
         if skipped:
             return web.json_response({
@@ -661,6 +779,9 @@ class RadioServer:
         """Start the radio server."""
         self._running = True
         self._start_time = time.time()
+
+        # Preload autoplaylist items into the queue.
+        await self._queue_autoplaylist()
 
         # Start the playback loop
         self._playback_task = asyncio.create_task(self._playback_loop())
